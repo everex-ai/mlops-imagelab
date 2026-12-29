@@ -23,7 +23,9 @@ from typing import Any, cast
 
 import django_rq
 from django.conf import settings
+from django.contrib.auth import password_validation
 from django.contrib.auth.models import Group, User
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.uploadedfile import UploadedFile
 from django.db import transaction
 from django.db.models import Count, Prefetch, prefetch_related_objects
@@ -33,6 +35,7 @@ from drf_spectacular.utils import OpenApiExample, extend_schema_field, extend_sc
 from numpy import random
 from PIL import Image
 from rest_framework import exceptions, serializers
+from rest_framework.authtoken.models import Token
 
 from cvat.apps.dataset_manager.formats.utils import get_label_color
 from cvat.apps.engine import field_validation, models
@@ -336,17 +339,68 @@ class UserSerializer(serializers.ModelSerializer):
         required=False,
         read_only=True,
     )
+    # Everex: lets an admin (e.g. Beacon's service account) reset another user's
+    # password with PATCH /api/users/{id}. Never returned in responses.
+    # Users change their own password via POST /api/auth/password/change instead.
+    password = serializers.CharField(
+        write_only=True,
+        required=False,
+        max_length=128,
+        trim_whitespace=False,
+        style={'input_type': 'password'},
+        help_text=(
+            "New password for another user. Only administrators may set it; "
+            "use /api/auth/password/change to change your own password."
+        ),
+    )
 
     class Meta:
         model = User
         fields = ('url', 'id', 'username', 'first_name', 'last_name', 'email',
             'groups', 'is_staff', 'is_superuser', 'is_active', 'last_login',
-            'date_joined', 'has_analytics_access')
+            'date_joined', 'has_analytics_access', 'password')
         read_only_fields = ('last_login', 'date_joined', 'has_analytics_access')
-        write_only_fields = ('password', )
         extra_kwargs = {
             'last_login': { 'allow_null': True }
         }
+
+    def validate_password(self, value: str) -> str:
+        request = self.context.get('request')
+        if request is None or self.instance is None:
+            raise exceptions.PermissionDenied('The password cannot be set here.')
+
+        if request.user.id == self.instance.id:
+            raise exceptions.PermissionDenied(
+                'Use /api/auth/password/change to change your own password.'
+            )
+
+        privilege = getattr(request, 'iam_context', {}).get('privilege')
+        if privilege != settings.IAM_ADMIN_ROLE:
+            raise exceptions.PermissionDenied(
+                "Only administrators may set another user's password."
+            )
+
+        try:
+            password_validation.validate_password(value, user=self.instance)
+        except DjangoValidationError as ex:
+            raise serializers.ValidationError(list(ex.messages)) from ex
+
+        return value
+
+    @transaction.atomic
+    def update(self, instance: User, validated_data: dict[str, Any]) -> User:
+        password = validated_data.pop('password', None)
+        instance = super().update(instance, validated_data)
+
+        if password is not None:
+            instance.set_password(password)
+            instance.save(update_fields=['password'])
+            # Changing the hash already invalidates the user's Django sessions
+            # (session auth hash check). Also revoke the login token issued by
+            # /api/auth/login, so an old login stops working right away.
+            Token.objects.filter(user=instance).delete()
+
+        return instance
 
 
 class DelimitedStringListField(serializers.ListField):
