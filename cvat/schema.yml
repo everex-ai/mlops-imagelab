@@ -9725,6 +9725,13 @@ components:
           title: Active
           description: Designates whether this user should be treated as active. Unselect
             this instead of deleting accounts.
+        password:
+          type: string
+          writeOnly: true
+          minLength: 1
+          description: New password for another user. Only administrators may set
+            it; use /api/auth/password/change to change your own password.
+          maxLength: 128
     PatchedWebhookWriteRequest:
       type: object
       properties:
